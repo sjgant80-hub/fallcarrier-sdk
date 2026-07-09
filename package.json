@@ -1,22 +1,24 @@
 {
   "name": "@ai-native-solutions/fallcarrier-sdk",
   "version": "1.0.0",
-  "description": "FallCarrier SDK — sovereign mobile connectivity. Mesh-first messaging over WebRTC, LoRa, and WebSocket relay.",
+  "description": "fallcarrier SDK · sovereign single-file library extracted from fallcarrier/index.html",
   "type": "module",
   "main": "src/index.js",
-  "exports": {
-    ".": "./src/index.js"
+  "types": "src/index.d.ts",
+  "files": ["src", "docs", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/",
+    "smoke": "node examples/smoke.js"
   },
-  "files": ["src", "README.md", "LICENSE"],
-  "keywords": ["mesh", "webrtc", "lora", "meshtastic", "relay", "sovereign", "off-grid", "did", "p2p"],
-  "author": "AI-Native Solutions <hello@ai-nativesolutions.com>",
+  "keywords": ["fallcarrier", "sdk", "sovereign", "ai-native-solutions"],
+  "author": "AI-Native Solutions",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/sjgant80-hub/fallcarrier-sdk.git"
   },
   "homepage": "https://sjgant80-hub.github.io/fallcarrier-sdk/",
-  "engines": {
-    "node": ">=18"
+  "publishConfig": {
+    "access": "public"
   }
 }

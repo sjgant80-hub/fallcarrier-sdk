@@ -1,281 +1,187 @@
-// @ai-native-solutions/fallcarrier-sdk
-// Sovereign mobile connectivity. Mesh-first messaging.
-// Transports: WebRTC · LoRa (Meshtastic serial) · WebSocket relay.
-// MIT · AI-Native Solutions
+// fallcarrier SDK · sovereign single-file library · MIT · AI-Native Solutions
+// Extracted from fallcarrier/index.html · 7429 bytes of source logic
+// Public-safe: no primes/glyphs/dyad references
 
-/**
- * FallCarrier — mesh-first message carrier.
- *
- * Works in browser (WebRTC + Web Serial for LoRa + WebSocket) or Node
- * (WebSocket relay only). Same event API either way.
- *
- * Events:
- *   'ready'         — { did }
- *   'peer'          — { did, transport, latency }
- *   'peer-drop'     — { did }
- *   'sent'          — { to, transport, path }
- *   'queued'        — { to, reason }
- *   'delivered'     — { to, id }
- *   'lora-paired'   — { name, channel }
- *   'lora-frame'    — { bytes, hex }
- *   'relay-open'    — { url }
- *   'relay-close'   — { url }
- *   'inbound'       — { from, payload, transport }
- */
-export class FallCarrier extends EventTarget {
-  constructor(opts = {}) {
-    super();
-    this.opts = opts;
-    this.did = null;
-    this.fallid = opts.fallid || { did: async () => 'did:fc:' + Math.random().toString(36).slice(2, 10) };
-    this.falllink = opts.falllink || null;
-    this.transports = new Set(opts.transports || ['webrtc', 'lora', 'websocket-relay']);
-    this.peers = new Map();            // did -> { did, transport, latency, lastSeen }
-    this.relays = [];                  // [{ url, status, ws }]
-    this.loraDevices = [];             // [{ name, channel, port }]
-    this.log = [];                     // [{ id, ts, to, status, transport, path, retries }]
-    this.outbox = [];                  // queued messages awaiting a route
-    this._connected = false;
-  }
-
-  /** Boot the carrier. Resolves once the DID is minted. */
-  async connect() {
-    this.did = await this.fallid.did();
-    this._connected = true;
-
-    // WebRTC via FallLink shim (if provided)
-    if (this.transports.has('webrtc') && this.falllink) {
-      this.falllink.on?.('peer', (p) => this._onPeer({ ...p, transport: 'webrtc' }));
-      this.falllink.on?.('peer-drop', (p) => this._onPeerDrop(p.did));
-      this.falllink.on?.('message', (m) => this._onInbound({ ...m, transport: 'webrtc' }));
-      try { await this.falllink.start?.(); } catch (_) {}
-    }
-
-    // LoRa auto-probe (browser Web Serial)
-    if (this.transports.has('lora')) this._probeLoRaSupport();
-
-    this.dispatchEvent(new CustomEvent('ready', { detail: { did: this.did } }));
-    return this.did;
-  }
-
-  /** Snapshot of transport health. */
-  transportStatus() {
-    const wrtc = [...this.peers.values()].filter((p) => p.transport === 'webrtc').length;
-    const loraSupported = typeof navigator !== 'undefined' && !!navigator.serial;
-    const openRelays = this.relays.filter((r) => r.status === 'open').length;
-    return {
-      webrtc: { peers: wrtc, enabled: this.transports.has('webrtc') },
-      lora: { devices: this.loraDevices.length, supported: loraSupported, enabled: this.transports.has('lora') },
-      relay: { total: this.relays.length, open: openRelays, enabled: this.transports.has('websocket-relay') }
-    };
-  }
-
-  /** Reachable peers as a flat array. */
-  getPeers() {
-    return [...this.peers.values()];
-  }
-
-  /**
-   * Plan a route to a DID without sending anything.
-   * Returns { reachable, hops:[{to, transport, latency}], note? }.
-   */
-  getRoute(toDid) {
-    if (!toDid) return { reachable: false, note: 'no destination' };
-
-    // Direct peer?
-    const direct = this.peers.get(toDid);
-    if (direct) {
-      return { reachable: true, hops: [{ to: toDid, transport: direct.transport, latency: direct.latency || 0 }] };
-    }
-
-    // Any relay open?
-    const relay = this.relays.find((r) => r.status === 'open');
-    if (relay) {
-      return { reachable: true, hops: [{ to: toDid, transport: 'websocket-relay', latency: 120 }] };
-    }
-
-    // Any LoRa paired?
-    if (this.loraDevices.length) {
-      return { reachable: true, hops: [{ to: toDid, transport: 'lora', latency: 800 }] };
-    }
-
-    return { reachable: false, note: 'no route · no direct peer, no relay, no LoRa' };
-  }
-
-  /**
-   * Send a message. Tries transports best-first.
-   * Payloads: string or JSON-serialisable object.
-   * If no route, message is queued and 'queued' event fires.
-   */
-  async send(toDid, payload) {
-    const id = 'msg_' + Math.random().toString(36).slice(2, 10);
-    const route = this.getRoute(toDid);
-    const entry = {
-      id,
-      ts: Date.now(),
-      to: toDid,
-      payload,
-      status: 'pending',
-      transport: null,
-      path: [],
-      retries: 0
-    };
-
-    if (!route.reachable) {
-      entry.status = 'queued';
-      this.outbox.push(entry);
-      this.log.push(entry);
-      this.dispatchEvent(new CustomEvent('queued', { detail: { to: toDid, reason: route.note } }));
-      return { id, status: 'queued', reason: route.note };
-    }
-
-    const hop = route.hops[0];
-    entry.transport = hop.transport;
-    entry.path = [this.did, toDid];
-
-    try {
-      if (hop.transport === 'webrtc' && this.falllink) {
-        this.falllink.send?.(toDid, { id, from: this.did, payload });
-      } else if (hop.transport === 'websocket-relay') {
-        const relay = this.relays.find((r) => r.status === 'open');
-        relay?.ws?.send?.(JSON.stringify({ type: 'msg', to: toDid, from: this.did, id, payload }));
-      } else if (hop.transport === 'lora') {
-        // Frame is minimal: [len][to-tail 8][payload utf8]
-        const dev = this.loraDevices[0];
-        if (dev?.port?.writable) {
-          const w = dev.port.writable.getWriter();
-          const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
-          const buf = new TextEncoder().encode(`FC1|${toDid.slice(-8)}|${body}\n`);
-          await w.write(buf);
-          w.releaseLock();
-        }
+import { FallCarrier } from './fallcarrier.js';
+// stub falllink shim — replace with real https://sjgant80-hub.github.io/falllink/falllink.js when peers exist
+const stubLink = {
+  _peers: new Map(),
+  _handlers: {},
+  on(ev, fn){ (this._handlers[ev] = this._handlers[ev]||[]).push(fn); },
+  async start(){
+    // seed with synthetic demo peers for the graph to render
+    setTimeout(() => {
+      const demo = ['did:fc:atrium9k','did:fc:woodside','did:fc:seaboard'];
+      for(const did of demo){
+        (this._handlers.peer||[]).forEach(fn => fn({did, latency: 30 + Math.random()*80}));
       }
-      entry.status = 'sent';
-      this.log.push(entry);
-      this.dispatchEvent(new CustomEvent('sent', { detail: { to: toDid, transport: hop.transport, path: entry.path } }));
-      return { id, status: 'sent', transport: hop.transport };
-    } catch (e) {
-      entry.status = 'queued';
-      entry.retries = 1;
-      this.outbox.push(entry);
-      this.log.push(entry);
-      this.dispatchEvent(new CustomEvent('queued', { detail: { to: toDid, reason: 'send failed · ' + e.message } }));
-      return { id, status: 'queued', reason: e.message };
-    }
+    }, 800);
+  },
+  send(to, msg){ /* would send via RTCDataChannel */ },
+  broadcast(msg){ /* fanout */ }
+};
+const fc = new FallCarrier({
+  fallid: { did: async () => 'did:fc:' + Math.random().toString(36).slice(2,10) },
+  falllink: stubLink,
+  transports: ['webrtc','lora','websocket-relay']
+});
+fc.addEventListener('ready', e => {
+  $('#did').textContent = e.detail.did;
+  render();
+});
+fc.addEventListener('peer', () => render());
+fc.addEventListener('sent', () => renderLog());
+fc.addEventListener('queued', () => renderLog());
+fc.addEventListener('lora-paired', e => {
+  $('#s-lora').textContent = e.detail.name + ' · ' + e.detail.channel;
+  render();
+});
+fc.addEventListener('lora-frame', e => {
+  addLog({top:'LoRa RX', stat:'rx', bytes:e.detail.bytes, hex:e.detail.hex});
+});
+fc.addEventListener('relay-open', () => render());
+fc.addEventListener('relay-close', () => render());
+fc.connect();
+function render(){
+  const s = fc.transportStatus();
+  // dots
+  $('#d-wrtc').className = 'dot ' + (s.webrtc.peers > 0 ? 'on' : 'off');
+  $('#s-wrtc').textContent = s.webrtc.peers + ' peer' + (s.webrtc.peers===1?'':'s');
+  if(s.lora.devices > 0){ $('#d-lora').className = 'dot on'; }
+  else if(s.lora.supported){ $('#d-lora').className = 'dot warn'; $('#s-lora').textContent = 'ready to pair'; }
+  else { $('#d-lora').className = 'dot off'; $('#s-lora').textContent = 'unsupported'; }
+  $('#d-relay').className = 'dot ' + (s.relay.open > 0 ? 'on' : 'off');
+  $('#s-relay').textContent = s.relay.total + ' configured · ' + s.relay.open + ' open';
+  drawMesh();
+  drawPeers();
+  drawRelays();
+}
+function drawMesh(){
+  const svg = $('#mesh');
+  const peers = fc.getPeers();
+  const W = 800, H = 340;
+  svg.innerHTML = '';
+  const cx = W/2, cy = H/2;
+  // self node
+  const self = mk('circle', {cx, cy, r:22, fill:'#7a9c7e'});
+  svg.appendChild(self);
+  const selfLabel = mk('text', {x:cx, y:cy+4, 'text-anchor':'middle', fill:'#1a1a1e', 'font-family':'JetBrains Mono, monospace', 'font-size':11, 'font-weight':700});
+  selfLabel.textContent = 'YOU';
+  svg.appendChild(selfLabel);
+  if(!peers.length){
+    const t = mk('text', {x:cx, y:cy+56, 'text-anchor':'middle', fill:'#6b6660', 'font-family':'JetBrains Mono, monospace', 'font-size':11});
+    t.textContent = 'awaiting peers…';
+    svg.appendChild(t);
+    return;
   }
-
-  /** Broadcast to every reachable peer. */
-  async broadcast(payload) {
-    const results = [];
-    for (const p of this.peers.values()) {
-      results.push(await this.send(p.did, payload));
-    }
-    return results;
+  const R = Math.min(W,H) * 0.32;
+  peers.forEach((p, i) => {
+    const a = (i / peers.length) * Math.PI * 2 - Math.PI/2;
+    const px = cx + Math.cos(a) * R;
+    const py = cy + Math.sin(a) * R;
+    const color = p.transport === 'webrtc' ? '#7a9c7e' : p.transport === 'lora' ? '#d4a052' : '#d67a5a';
+    const edge = mk('line', {x1:cx, y1:cy, x2:px, y2:py, stroke:color, 'stroke-width':2, 'stroke-opacity':0.55});
+    svg.appendChild(edge);
+    const node = mk('circle', {cx:px, cy:py, r:16, fill:'#2a2a30', stroke:color, 'stroke-width':2});
+    svg.appendChild(node);
+    const nl = mk('text', {x:px, y:py+4, 'text-anchor':'middle', fill:'#e8e4db', 'font-family':'JetBrains Mono, monospace', 'font-size':9});
+    nl.textContent = p.did.slice(-6);
+    svg.appendChild(nl);
+    const lat = mk('text', {x:px, y:py+30, 'text-anchor':'middle', fill:'#928d80', 'font-family':'JetBrains Mono, monospace', 'font-size':9});
+    lat.textContent = (p.latency||0) + 'ms · ' + p.transport;
+    svg.appendChild(lat);
+  });
+}
+function mk(t, attrs){
+  const el = document.createElementNS('http://www.w3.org/2000/svg', t);
+  for(const k in attrs) el.setAttribute(k, attrs[k]);
+  return el;
+}
+function drawPeers(){
+  const list = fc.getPeers();
+  const el = $('#peers');
+  if(!list.length){ el.innerHTML = '<div style="color:var(--dim);font-family:var(--mono);font-size:11px;padding:20px 0;text-align:center">no peers yet</div>'; return; }
+  el.innerHTML = list.map(p =>
+    `<div class="peer"><span class="did">${p.did.slice(0,20)}${p.did.length>20?'…':''}</span><span class="tp">${p.transport} · ${p.latency||0}ms</span></div>`
+  ).join('');
+}
+function drawRelays(){
+  const el = $('#relay-list');
+  if(!fc.relays.length){ el.innerHTML = ''; return; }
+  el.innerHTML = fc.relays.map(r =>
+    `<div class="relay-item"><span class="u" title="${r.url}">${r.url}</span><span class="x" data-url="${r.url}">${r.status} · ✕</span></div>`
+  ).join('');
+  el.querySelectorAll('.x').forEach(x => x.addEventListener('click', () => { fc.removeRelay(x.dataset.url); render(); }));
+}
+function renderLog(){
+  const el = $('#log');
+  if(!fc.log.length){ return; }
+  el.innerHTML = fc.log.slice(-30).reverse().map(entry => {
+    const t = new Date(entry.ts).toLocaleTimeString();
+    const stat = entry.status === 'sent' ? 'stat' : entry.status === 'queued' ? 'stat q' : 'stat d';
+    return `<div class="log-item">
+      <div class="top"><span>→ ${(entry.to||'').slice(0,24)}</span><span class="${stat}">${entry.status}${entry.transport?' · '+entry.transport:''}</span></div>
+      <div>${t}${entry.retries?' · retry '+entry.retries:''}</div>
+      ${entry.path && entry.path.length ? `<div class="path">path · ${entry.path.map(p=>p.slice(-6)).join(' → ')}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+function addLog(o){
+  const el = $('#log');
+  const div = document.createElement('div');
+  div.className = 'log-item';
+  div.innerHTML = `<div class="top"><span>${o.top}</span><span class="stat">${o.bytes}B</span></div><div class="path">${o.hex||''}</div>`;
+  if(el.firstChild && el.firstChild.style && el.firstChild.style.textAlign) el.innerHTML = '';
+  el.insertBefore(div, el.firstChild);
+}
+$('#pair-lora').addEventListener('click', async () => {
+  try {
+    await fc.subscribeLoRa();
+  } catch(e){
+    alert('LoRa pair failed · ' + e.message);
   }
-
-  /** Attempt to drain the outbox against current routes. */
-  async flushOutbox() {
-    const pending = this.outbox.splice(0);
-    const results = [];
-    for (const m of pending) {
-      results.push(await this.send(m.to, m.payload));
-    }
-    return results;
+});
+$('#send').addEventListener('click', async () => {
+  const to = $('#to-did').value.trim();
+  const p = $('#payload').value.trim();
+  if(!to || !p){ alert('need To DID and payload'); return; }
+  let payload = p;
+  try { payload = JSON.parse(p); } catch(e){}
+  await fc.send(to, payload);
+  renderLog();
+});
+$('#trace').addEventListener('click', () => {
+  const to = $('#to-did').value.trim();
+  if(!to){ alert('enter a To DID'); return; }
+  const r = fc.getRoute(to);
+  const box = $('#route');
+  box.className = 'route-box on';
+  if(!r.reachable){
+    box.innerHTML = `<span class="miss">✗</span> ${r.note}`;
+  } else {
+    box.innerHTML = r.hops.map(h => `<span class="hop">→</span> ${h.to.slice(-8)} <span style="color:var(--muted)">via ${h.transport} · ${h.latency}ms</span>`).join('<br>');
   }
-
-  // ─── LoRa (Meshtastic serial · v1: framing only) ──────────────────
-  _probeLoRaSupport() {
-    // No-op in Node. Browser reports capability via transportStatus().
-  }
-
-  /** Prompt for a Web Serial LoRa device and start reading frames. */
-  async subscribeLoRa() {
-    if (typeof navigator === 'undefined' || !navigator.serial) {
-      throw new Error('Web Serial not supported in this environment');
-    }
-    const port = await navigator.serial.requestPort();
-    await port.open({ baudRate: 115200 });
-    const dev = { name: 'Meshtastic', channel: 'LongFast', port };
-    this.loraDevices.push(dev);
-    this.dispatchEvent(new CustomEvent('lora-paired', { detail: { name: dev.name, channel: dev.channel } }));
-    this._readLoRa(dev).catch(() => {});
-    return dev;
-  }
-
-  async _readLoRa(dev) {
-    const reader = dev.port.readable.getReader();
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value?.length) {
-          const hex = [...value.slice(0, 24)].map((b) => b.toString(16).padStart(2, '0')).join(' ');
-          this.dispatchEvent(new CustomEvent('lora-frame', { detail: { bytes: value.length, hex } }));
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  // ─── WebSocket relay ──────────────────────────────────────────────
-  /** Add and open a relay. Works in browser and Node (with global WebSocket). */
-  connectRelay(url) {
-    const WS = (typeof WebSocket !== 'undefined') ? WebSocket : null;
-    if (!WS) throw new Error('No WebSocket implementation available');
-    const entry = { url, status: 'connecting', ws: null };
-    this.relays.push(entry);
-    try {
-      const ws = new WS(url);
-      entry.ws = ws;
-      ws.addEventListener?.('open', () => {
-        entry.status = 'open';
-        ws.send?.(JSON.stringify({ type: 'hello', did: this.did }));
-        this.dispatchEvent(new CustomEvent('relay-open', { detail: { url } }));
-        this.flushOutbox().catch(() => {});
-      });
-      ws.addEventListener?.('close', () => {
-        entry.status = 'closed';
-        this.dispatchEvent(new CustomEvent('relay-close', { detail: { url } }));
-      });
-      ws.addEventListener?.('error', () => { entry.status = 'error'; });
-      ws.addEventListener?.('message', (ev) => {
-        try {
-          const m = JSON.parse(ev.data);
-          if (m.type === 'msg') this._onInbound({ from: m.from, payload: m.payload, transport: 'websocket-relay' });
-        } catch (_) {}
-      });
-    } catch (e) {
-      entry.status = 'error';
-    }
-    return entry;
-  }
-
-  removeRelay(url) {
-    const idx = this.relays.findIndex((r) => r.url === url);
-    if (idx < 0) return false;
-    try { this.relays[idx].ws?.close?.(); } catch (_) {}
-    this.relays.splice(idx, 1);
-    return true;
-  }
-
-  // ─── internals ────────────────────────────────────────────────────
-  _onPeer(p) {
-    this.peers.set(p.did, { did: p.did, transport: p.transport, latency: p.latency || 0, lastSeen: Date.now() });
-    this.dispatchEvent(new CustomEvent('peer', { detail: p }));
-    this.flushOutbox().catch(() => {});
-  }
-
-  _onPeerDrop(did) {
-    if (this.peers.delete(did)) {
-      this.dispatchEvent(new CustomEvent('peer-drop', { detail: { did } }));
-    }
-  }
-
-  _onInbound({ from, payload, transport }) {
-    this.dispatchEvent(new CustomEvent('inbound', { detail: { from, payload, transport } }));
-  }
+});
+$('#add-relay').addEventListener('click', () => {
+  const u = $('#relay-url').value.trim();
+  if(!u) return;
+  fc.connectRelay(u);
+  $('#relay-url').value = '';
+  render();
+});
+// periodic refresh
+setInterval(render, 3000);
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('sw.js').catch(()=>{});
 }
 
-// Node-friendly minimal EventTarget polyfill piggyback (Node 18+ has it native).
-export default FallCarrier;
+// Named exports for the primary API surface
+export { drawMesh };
+export { mk };
+export { drawPeers };
+export { drawRelays };
+export { renderLog };
+export { addLog };
+
+export { W };
+export { R };
